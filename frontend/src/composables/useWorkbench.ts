@@ -98,6 +98,42 @@ const crossValidateFields: Record<string, { module: string; field: string }> = {
   '种群普查.目标物种': { module: 'species_register', field: '物种名称' },
 }
 
+const actionValueFields: Record<string, string[]> = {
+  '退回补充': ['退回原因'],
+  '登记同夜可核范围': ['可核数量范围'],
+  '接领专项补查': [],
+  '回交专项补查': ['补查结果'],
+  '核准同夜数量': ['核查数量', '核查人'],
+  '暂存比较': [],
+  '保留草稿': [],
+  '派发专项补查': [],
+  '保存新一轮比较': [],
+  '核准正式比较': ['核准人'],
+  '发布正式比较': [],
+}
+
+export function actionNeedsValues(action: string): string[] {
+  return actionValueFields[action] ?? []
+}
+
+const fieldHints: Record<string, string> = {
+  '登记同夜可核范围': '登记审核员核实到的同夜真实可核范围（如 17 到 24）与尚缺时段；区间不是最终值。',
+  '接领专项补查': '观测组从补证待办接领派单，只补查当夜缺失时段。',
+  '回交专项补查': '回交只对应当夜缺失时段；不得用次日观察替代。',
+  '核准同夜数量': '照片核查出的同夜单一精确数量，例如 19。',
+  '暂存比较': '使用当前可核区间与缺失时段暂存；草稿不是最终值。',
+  '保留草稿': '保留草稿时不产生派单，核准前仍不能发布正式比较。',
+  '派发专项补查': '从原草稿把缺失时段提交给观测组做专项补查。',
+  '保存新一轮比较': '照片核准后保存含原来源的新一轮比较；核准前不能发布。',
+  '核准正式比较': '核准人确认后，正式比较才具备发布门槛。',
+  '发布正式比较': '发布当夜核准的精确数量，并保留来源与当时数据。',
+  '退回补充': '填写退回原因；原记录保留可查，但不再具备正式资格。',
+}
+
+export function actionHint(action: string): string {
+  return fieldHints[action] ?? ''
+}
+
 export function useWorkbench(moduleKey: () => string) {
   const meta = computed(() => moduleMeta(moduleKey()))
   const rows = ref<EntryRow[]>([])
@@ -160,6 +196,10 @@ export function useWorkbench(moduleKey: () => string) {
   }
 
   function getAvailableActions(row: EntryRow): string[] {
+    // 后端按记录类型/派单状态给出可执行动作；离线或旧数据时退回前端状态推断。
+    if (Array.isArray(row.available_actions)) {
+      return row.available_actions as string[]
+    }
     const current = String(row.status)
     const allActions = meta.value.actions
     const targets = meta.value.actionTargets
@@ -246,14 +286,16 @@ export function useWorkbench(moduleKey: () => string) {
     }
   }
 
-  async function runAction(action: string, row: EntryRow) {
+  async function runAction(action: string, row: EntryRow, values: Record<string, string> = {}) {
     errorMessage.value = ''
     try {
-      const result = await applyAction(meta.value.key, Number(row.id), action)
+      const result = await applyAction(meta.value.key, Number(row.id), action, values)
       if (!result.ok) throw new Error(result.message)
       await reload()
+      return true
     } catch (error) {
       errorMessage.value = error instanceof Error ? error.message : '操作失败'
+      return false
     }
   }
 

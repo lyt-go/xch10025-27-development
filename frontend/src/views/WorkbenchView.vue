@@ -13,6 +13,15 @@
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate" :disabled="!canCreate">
           登记{{ meta.entity }}
         </button>
+        <button
+          v-if="meta.key === 'behavior_observe'"
+          class="btn"
+          data-testid="supplement-entry"
+          type="button"
+          @click="openSupplement"
+        >
+          补证入口
+        </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows" :disabled="rows.length === 0">
           导出{{ meta.name }}清单
         </button>
@@ -90,9 +99,18 @@
               type="button"
               :data-testid="`action-${row.id}-${action}`"
               :disabled="isActionDisabled(action, row)"
-              @click="runAction(action, row)"
+              @click="startAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.key === 'data_analysis'"
+              class="link"
+              type="button"
+              :data-testid="`detail-${row.id}`"
+              @click="detailRow = row"
+            >
+              当夜详情
             </button>
           </td>
         </tr>
@@ -103,6 +121,51 @@
         </tr>
       </tbody>
     </table></div>
+
+    <!-- 观测组补证待办：退回观测与专项补查派单 -->
+    <div v-if="meta.key === 'behavior_observe' && supplements" class="ref-panel" data-testid="supplement-workbench">
+      <h4>补证待办</h4>
+      <p class="muted">退回观测需补证；专项补查只从分析负责人的原草稿派出，未派单时此处没有新任务。</p>
+      <div class="ref-grid">
+        <span class="ref-card">待接领专项补查：{{ supplements.special_tasks.length }}</span>
+        <span class="ref-card">退回观测待补证：{{ supplements.returned.length }}</span>
+      </div>
+      <div v-if="supplements.special_tasks.length" class="supplement-tasks">
+        <div v-for="task in supplements.special_tasks" :key="task.id" class="supplement-task">
+          <span class="ref-module">#{{ task.id }}</span>
+          <span class="ref-status">{{ task.专项补查编号 }} · {{ task.派单状态 }}</span>
+          <span>只补查缺失时段：{{ task.缺失时段 }}</span>
+        </div>
+      </div>
+      <p v-else class="empty-state">观测组此时没有专项补查派单。</p>
+    </div>
+
+    <!-- 观测员补证入口：同夜修订 / 次日新观察 -->
+    <div v-if="showSupplement" class="modal-backdrop" data-testid="supplement-modal">
+      <form class="modal" @submit.prevent="submitSupplement">
+        <h3>补证入口</h3>
+        <p class="muted">同夜修订不覆盖退回的原观测；次日新观察只用于次日独立回查。</p>
+        <label class="create-field">
+          <span>补证类型</span>
+          <select v-model="supplementValues.记录类型" data-testid="supplement-type">
+            <option value="同夜修订">同夜修订</option>
+            <option value="次日新观察">次日新观察</option>
+          </select>
+        </label>
+        <label v-for="field in supplementFields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="supplementValues[field]" :data-testid="`supplement-${field}`" />
+        </label>
+        <p v-if="supplementType === '次日新观察'" class="muted">
+          次日新观察只用于次日独立回查，不能代替同夜计数；同夜归属填所对照的当夜日期。
+        </p>
+        <p v-if="supplementError" class="error-text">{{ supplementError }}</p>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="showSupplement = false">取消</button>
+          <button class="btn primary" type="submit" data-testid="supplement-submit">提交补证</button>
+        </div>
+      </form>
+    </div>
 
     <!-- 登记表单 -->
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
@@ -131,6 +194,21 @@
     </div>
 
     <!-- 跨模块引用详情面板 -->
+    <NightAnalysisPanel v-if="detailRow" :entry="detailRow" :module-key="meta.key" @close="detailRow = null" />
+
+    <!-- 动作取值对话框：区间、缺失时段、核准人等 -->
+    <ActionDialog
+      v-if="pendingAction"
+      :visible="true"
+      :action="pendingAction"
+      :row="pendingRow"
+      :meta="meta"
+      :fields="pendingFields"
+      :hint="pendingHint"
+      @cancel="resetPendingAction"
+      @confirm="confirmPendingAction"
+    />
+
     <div v-if="expandedRow" class="ref-panel">
       <h4>{{ meta.entity }} {{ expandedRow.id }} 的跨模块关联</h4>
       <div v-if="getRowRefs(expandedRow).length" class="ref-grid">
@@ -152,7 +230,14 @@
 </template>
 
 <script setup lang="ts">
-import { availableRoles, useWorkbench } from '@/composables/useWorkbench'
+import { computed, ref, watch } from 'vue'
+
+import { actionHint, actionNeedsValues, availableRoles, useWorkbench } from '@/composables/useWorkbench'
+import { createEntry, loadSupplementWorkbench } from '@/api/backend-service'
+import type { SupplementWorkbench } from '@/api/backend-service'
+import type { EntryRow } from '@/data/types'
+import ActionDialog from '@/views/ActionDialog.vue'
+import NightAnalysisPanel from '@/views/NightAnalysisPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const {
@@ -160,8 +245,118 @@ const {
   createValues, createWarnings, expandedRow, currentRole, canCreate, crossRefs,
   stats, statusSummary, getRowRefs, toggleRowRefs, getAvailableActions,
   isWarnAction, isActionDisabled, onFieldChange, resetFilters, exportRows,
-  openCreate, submitCreate, runAction,
+  openCreate, submitCreate, runAction, reload,
 } = useWorkbench(() => props.moduleKey)
+
+// 动作完成后刷新补证待办，接领/回交等状态立即反映在观测组待办里。
+const originalRunAction = runAction
+async function runActionWithWorkbench(action: string, row: EntryRow, values: Record<string, string> = {}) {
+  const ok = await originalRunAction(action, row, values)
+  if (ok && props.moduleKey === 'behavior_observe') await loadSupplements()
+  return ok
+}
+
+const detailRow = ref<EntryRow | null>(null)
+const supplements = ref<SupplementWorkbench | null>(null)
+const showSupplement = ref(false)
+const supplementValues = ref<Record<string, string>>({
+  记录类型: '同夜修订',
+  观测对象: '',
+  行为类型: '',
+  起止时间: '',
+  参与个体数: '',
+  环境条件: '',
+  观测人: '',
+  观测日期: '',
+  同夜归属: '',
+  关联原记录: '',
+  缺失时段: '',
+  观测时段: '',
+})
+const supplementType = computed(() => supplementValues.value['记录类型'])
+const supplementFields = computed(() => {
+  const base = ['观测对象', '行为类型', '起止时间', '参与个体数', '环境条件', '观测人', '观测日期']
+  if (supplementType.value === '同夜修订') {
+    return [...base, '同夜归属', '关联原记录', '缺失时段', '观测时段']
+  }
+  return [...base, '同夜归属']
+})
+const supplementError = ref('')
+
+function openSupplement() {
+  supplementValues.value = {
+    记录类型: '同夜修订', 观测对象: '', 行为类型: '', 起止时间: '', 参与个体数: '',
+    环境条件: '', 观测人: currentRole.value || '', 观测日期: '', 同夜归属: '',
+    关联原记录: '', 缺失时段: '', 观测时段: '',
+  }
+  supplementError.value = ''
+  showSupplement.value = true
+}
+
+async function submitSupplement() {
+  supplementError.value = ''
+  try {
+    const payload: Record<string, string> = {}
+    for (const [key, value] of Object.entries(supplementValues.value)) {
+      if (String(value).trim()) payload[key] = String(value)
+    }
+    const result = await createEntry('behavior_observe', payload)
+    if (!result.ok) throw new Error(result.message)
+    showSupplement.value = false
+    await reload()
+    await loadSupplements()
+  } catch (error) {
+    supplementError.value = error instanceof Error ? error.message : '补证提交失败'
+  }
+}
+
+async function loadSupplements() {
+  try {
+    supplements.value = await loadSupplementWorkbench()
+  } catch {
+    supplements.value = null
+  }
+}
+
+watch(
+  () => props.moduleKey,
+  async (key) => {
+    if (key === 'behavior_observe') await loadSupplements()
+    else supplements.value = null
+  },
+  { immediate: true },
+)
+const pendingAction = ref('')
+const pendingRow = ref<EntryRow | null>(null)
+
+const pendingFields = ref<string[]>([])
+const pendingHint = ref('')
+
+function startAction(action: string, row: EntryRow) {
+  const fields = actionNeedsValues(action)
+  if (!fields.length) {
+    void runActionWithWorkbench(action, row)
+    return
+  }
+  pendingAction.value = action
+  pendingRow.value = row
+  pendingFields.value = fields
+  pendingHint.value = actionHint(action)
+}
+
+function resetPendingAction() {
+  pendingAction.value = ''
+  pendingRow.value = null
+  pendingFields.value = []
+  pendingHint.value = ''
+}
+
+async function confirmPendingAction(values: Record<string, string>) {
+  if (!pendingRow.value) return
+  const ok = await runActionWithWorkbench(pendingAction.value, pendingRow.value, values)
+  if (ok) resetPendingAction()
+}
+
 </script>
 
 <style scoped>

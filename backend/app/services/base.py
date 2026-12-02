@@ -1,9 +1,17 @@
-"""模块服务基类：共享查询、登记、动作和统计骨架；支持跨模块数据验证。"""
+"""模块服务基类：共享查询、登记、动作和统计骨架；支持跨模块数据验证。
+
+动作可以携带表单取值；需要写其它模块时登记“提交后副作用”，由基类在本模块事务
+提交之后再执行，避免在同一个 SQLite 写事务里嵌套另一个模块的写事务。
+"""
 from __future__ import annotations
 
-from typing import Any
+from contextvars import ContextVar
+from typing import Any, Callable
 
 from app.store import store
+
+_ACTION_VALUES: ContextVar[dict[str, Any]] = ContextVar("action_values", default={})
+_POST_COMMIT: ContextVar[list[Callable[[], None]]] = ContextVar("post_commit", default=[])
 
 
 class BaseModuleService:
@@ -98,9 +106,48 @@ class BaseModuleService:
                     errors.append(f"{field_name}「{value}」状态为「{current_status}」，需要状态为「{allowed}」")
         return errors
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+    def run_action(
+        self, entry_id: int, action: str, values: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any] | None, str]:
+        token = _ACTION_VALUES.set(values or {})
+        after: list[Callable[[], None]] = []
+        after_token = _POST_COMMIT.set(after)
+        try:
+            with store.edit(self.MODULE):
+                result = self._run_action(entry_id, action)
+        finally:
+            _ACTION_VALUES.reset(token)
+            _POST_COMMIT.reset(after_token)
+        if result[0] is not None:
+            for callback in after:
+                callback()
+        return result
+
+    def action_values(self) -> dict[str, Any]:
+        """当前动作携带的表单取值（未传时为空字典）。"""
+        return _ACTION_VALUES.get()
+
+    @staticmethod
+    def defer_after_commit(callback: Callable[[], None]) -> None:
+        """登记一个在本模块事务提交后执行的回调。"""
+        _POST_COMMIT.get().append(callback)
+
+    def available_actions(self, entry: dict[str, Any]) -> list[str]:
+        """按记录当前状态过滤可执行动作；默认与前端的状态顺序一致。"""
+        current = str(entry.get("status", ""))
+        if current not in self.STATUS_ORDER:
+            return list(self.ACTION_RULES)
+        current_index = self.STATUS_ORDER.index(current)
+        actions = []
+        for action, target in self.ACTION_RULES.items():
+            if target not in self.STATUS_ORDER:
+                actions.append(action)
+                continue
+            if self.STATUS_ORDER.index(target) > current_index:
+                actions.append(action)
+            elif any(token in action for token in ("退回", "重查", "复查", "更新")):
+                actions.append(action)
+        return actions
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
